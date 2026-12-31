@@ -1,0 +1,345 @@
+diff --git a/ios/MihonRuntime/BytecodeOverlay.java b/ios/MihonRuntime/BytecodeOverlay.java
+index dbc08a46..cb3c1144 100644
+--- a/ios/MihonRuntime/BytecodeOverlay.java
++++ b/ios/MihonRuntime/BytecodeOverlay.java
+@@ -9,6 +9,7 @@ import org.objectweb.asm.ClassWriter;
+ import org.objectweb.asm.FieldVisitor;
+ import org.objectweb.asm.MethodVisitor;
+ import org.objectweb.asm.Opcodes;
++import org.objectweb.asm.Label;
+ import org.objectweb.asm.Type;
+ import org.objectweb.asm.commons.GeneratorAdapter;
+ import org.objectweb.asm.commons.Method;
+@@ -43,7 +44,8 @@ public final class BytecodeOverlay {
+         }
+         try (var input = new JarFile(arguments[0]);
+              var output = new JarOutputStream(Files.newOutputStream(Path.of(arguments[1])))) {
+-            writeClass(output, CLASS_HIERARCHY, fixDexAnalysis(readClass(input, CLASS_HIERARCHY)));
++            writeClass(output, CLASS_HIERARCHY,
++                    fixRepairAllocation(fixDexAnalysis(readClass(input, CLASS_HIERARCHY))));
+             String compressionClass = COMPRESSION.getInternalName() + ".class";
+             writeClass(output, compressionClass, fixCompression(readClass(input, compressionClass)));
+             String imageProxyClass = IMAGE_PROXY + ".class";
+@@ -73,6 +75,48 @@ public final class BytecodeOverlay {
+         output.closeEntry();
+     }
+ 
++    private static byte[] fixRepairAllocation(byte[] input) {
++        return fixRepairAllocation(new ClassReader(input));
++    }
++
++    private static byte[] fixRepairAllocation(ClassReader input) {
++        // The pinned runtime rewrites a concrete allocation to Object when an
++        // Object-typed call receives it (for example ArrayList.add(Object)):
++        // isAssignableFrom(concrete, Object) is true, so repairAllocation
++        // replaces the allocation with Object. That produces new Object followed
++        // by a subclass constructor, which the JVM rejects. Never downgrade a
++        // concrete allocation to Object.
++        ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
++        input.accept(new ClassVisitor(Opcodes.ASM9, writer) {
++            @Override
++            public MethodVisitor visitMethod(int access, String name, String descriptor,
++                    String signature, String[] exceptions) {
++                MethodVisitor delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
++                if (!"repairAllocation".equals(name)
++                        || !"(Lorg/objectweb/asm/tree/analysis/SourceValue;Ljava/lang/String;Ljava/lang/String;)Z"
++                                .equals(descriptor)) {
++                    return delegate;
++                }
++                return new MethodVisitor(Opcodes.ASM9, delegate) {
++                    @Override
++                    public void visitCode() {
++                        super.visitCode();
++                        super.visitVarInsn(Opcodes.ALOAD, 2);
++                        super.visitLdcInsn("java/lang/Object");
++                        super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "equals",
++                                "(Ljava/lang/Object;)Z", false);
++                        Label skip = new Label();
++                        super.visitJumpInsn(Opcodes.IFEQ, skip);
++                        super.visitInsn(Opcodes.ICONST_0);
++                        super.visitInsn(Opcodes.IRETURN);
++                        super.visitLabel(skip);
++                    }
++                };
++            }
++        }, 0);
++        return writer.toByteArray();
++    }
++
+     private static byte[] fixDexAnalysis(ClassReader input) {
+         // DEX translation can undercount the operand stack slots. Upstream routes every
+         // analysis through one helper that retries with a larger bound; computing the
+diff --git a/ios/MihonRuntime/SChapter$ContentAccess.java b/ios/MihonRuntime/SChapter$ContentAccess.java
+new file mode 100644
+index 00000000..f1bd19e9
+--- /dev/null
++++ b/ios/MihonRuntime/SChapter$ContentAccess.java
+@@ -0,0 +1,33 @@
++package eu.kanade.tachiyomi.source.model;
++
++import java.io.Serializable;
++import kotlin.time.Instant;
++
++public interface SChapter$ContentAccess extends Serializable {
++    final class Open implements SChapter$ContentAccess, Serializable {
++        public static final Open INSTANCE = new Open();
++        private Open() {}
++    }
++
++    final class Locked implements SChapter$ContentAccess, Serializable {
++        public static final Locked INSTANCE = new Locked();
++        private Locked() {}
++    }
++
++    final class Unlocked implements SChapter$ContentAccess, Serializable {
++        public static final Unlocked INSTANCE = new Unlocked();
++        private Unlocked() {}
++    }
++
++    final class Scheduled implements SChapter$ContentAccess, Serializable {
++        public final Instant unlockAt;
++
++        public Scheduled(Instant unlockAt) {
++            this.unlockAt = unlockAt;
++        }
++
++        public Instant getUnlockAt() {
++            return unlockAt;
++        }
++    }
++}
+diff --git a/ios/MihonRuntime/SChapter$Stats.java b/ios/MihonRuntime/SChapter$Stats.java
+new file mode 100644
+index 00000000..163c4de2
+--- /dev/null
++++ b/ios/MihonRuntime/SChapter$Stats.java
+@@ -0,0 +1,32 @@
++package eu.kanade.tachiyomi.source.model;
++
++import java.io.Serializable;
++import java.util.Objects;
++
++public final class SChapter$Stats implements Serializable {
++    public final Long views;
++    public final Long likes;
++
++    public SChapter$Stats() {
++        this(null, null);
++    }
++
++    public SChapter$Stats(Long views, Long likes) {
++        this.views = views;
++        this.likes = likes;
++    }
++
++    public Long getViews() { return views; }
++    public Long getLikes() { return likes; }
++
++    @Override
++    public boolean equals(Object other) {
++        if (this == other) return true;
++        if (!(other instanceof SChapter$Stats)) return false;
++        SChapter$Stats that = (SChapter$Stats) other;
++        return Objects.equals(views, that.views) && Objects.equals(likes, that.likes);
++    }
++
++    @Override
++    public int hashCode() { return Objects.hash(views, likes); }
++}
+diff --git a/ios/MihonRuntime/SManga$ExternalLink.java b/ios/MihonRuntime/SManga$ExternalLink.java
+new file mode 100644
+index 00000000..7962aab5
+--- /dev/null
++++ b/ios/MihonRuntime/SManga$ExternalLink.java
+@@ -0,0 +1,38 @@
++package eu.kanade.tachiyomi.source.model;
++
++import java.io.Serializable;
++import java.util.Objects;
++
++public final class SManga$ExternalLink implements Serializable {
++    public final String label;
++    public final String url;
++    public final String language;
++
++    public SManga$ExternalLink(String label, String url, String language) {
++        this.label = label;
++        this.url = url;
++        this.language = language;
++    }
++
++    public String getLabel() { return label; }
++    public String getUrl() { return url; }
++    public String getLanguage() { return language; }
++
++    @Override
++    public boolean equals(Object other) {
++        if (this == other) return true;
++        if (!(other instanceof SManga$ExternalLink)) return false;
++        SManga$ExternalLink that = (SManga$ExternalLink) other;
++        return Objects.equals(label, that.label)
++                && Objects.equals(url, that.url)
++                && Objects.equals(language, that.language);
++    }
++
++    @Override
++    public int hashCode() { return Objects.hash(label, url, language); }
++
++    @Override
++    public String toString() {
++        return "ExternalLink(label=" + label + ", url=" + url + ", language=" + language + ")";
++    }
++}
+diff --git a/ios/MihonRuntime/SManga$ExtraInfo.java b/ios/MihonRuntime/SManga$ExtraInfo.java
+new file mode 100644
+index 00000000..1a76503d
+--- /dev/null
++++ b/ios/MihonRuntime/SManga$ExtraInfo.java
+@@ -0,0 +1,31 @@
++package eu.kanade.tachiyomi.source.model;
++
++import java.io.Serializable;
++import java.util.Objects;
++
++public final class SManga$ExtraInfo implements Serializable {
++    public final String label;
++    public final String value;
++
++    public SManga$ExtraInfo(String label, String value) {
++        this.label = label;
++        this.value = value;
++    }
++
++    public String getLabel() { return label; }
++    public String getValue() { return value; }
++
++    @Override
++    public boolean equals(Object other) {
++        if (this == other) return true;
++        if (!(other instanceof SManga$ExtraInfo)) return false;
++        SManga$ExtraInfo that = (SManga$ExtraInfo) other;
++        return Objects.equals(label, that.label) && Objects.equals(value, that.value);
++    }
++
++    @Override
++    public int hashCode() { return Objects.hash(label, value); }
++
++    @Override
++    public String toString() { return "ExtraInfo(label=" + label + ", value=" + value + ")"; }
++}
+diff --git a/ios/MihonRuntime/SManga$Rating.java b/ios/MihonRuntime/SManga$Rating.java
+new file mode 100644
+index 00000000..06237ad9
+--- /dev/null
++++ b/ios/MihonRuntime/SManga$Rating.java
+@@ -0,0 +1,31 @@
++package eu.kanade.tachiyomi.source.model;
++
++import java.io.Serializable;
++import java.util.Objects;
++
++public final class SManga$Rating implements Serializable {
++    public final int score;
++    public final Integer votes;
++
++    public SManga$Rating(int score, Integer votes) {
++        this.score = score;
++        this.votes = votes;
++    }
++
++    public int getScore() { return score; }
++    public Integer getVotes() { return votes; }
++
++    @Override
++    public boolean equals(Object other) {
++        if (this == other) return true;
++        if (!(other instanceof SManga$Rating)) return false;
++        SManga$Rating that = (SManga$Rating) other;
++        return score == that.score && Objects.equals(votes, that.votes);
++    }
++
++    @Override
++    public int hashCode() { return Objects.hash(score, votes); }
++
++    @Override
++    public String toString() { return "Rating(score=" + score + ", votes=" + votes + ")"; }
++}
+diff --git a/ios/MihonRuntime/SManga$Stats.java b/ios/MihonRuntime/SManga$Stats.java
+new file mode 100644
+index 00000000..aa82fc79
+--- /dev/null
++++ b/ios/MihonRuntime/SManga$Stats.java
+@@ -0,0 +1,38 @@
++package eu.kanade.tachiyomi.source.model;
++
++import java.io.Serializable;
++import java.util.Objects;
++
++public final class SManga$Stats implements Serializable {
++    public final Long views;
++    public final Long likes;
++    public final Long followers;
++
++    public SManga$Stats(Long views, Long likes, Long followers) {
++        this.views = views;
++        this.likes = likes;
++        this.followers = followers;
++    }
++
++    public Long getViews() { return views; }
++    public Long getLikes() { return likes; }
++    public Long getFollowers() { return followers; }
++
++    @Override
++    public boolean equals(Object other) {
++        if (this == other) return true;
++        if (!(other instanceof SManga$Stats)) return false;
++        SManga$Stats that = (SManga$Stats) other;
++        return Objects.equals(views, that.views)
++                && Objects.equals(likes, that.likes)
++                && Objects.equals(followers, that.followers);
++    }
++
++    @Override
++    public int hashCode() { return Objects.hash(views, likes, followers); }
++
++    @Override
++    public String toString() {
++        return "Stats(views=" + views + ", likes=" + likes + ", followers=" + followers + ")";
++    }
++}
+diff --git a/ios/MihonRuntime/prepare.sh b/ios/MihonRuntime/prepare.sh
+index 08b56704..b843f878 100755
+--- a/ios/MihonRuntime/prepare.sh
++++ b/ios/MihonRuntime/prepare.sh
+@@ -54,6 +54,17 @@ xcrun --sdk iphoneos clang++ -target arm64-apple-ios15.0 -isysroot "$sdk" -dynam
+   -lz -framework Foundation -framework CoreFoundation -o "$framework/OpenJDKRuntime"
+ 
+ cp "$archives/MExtensionServer-ios.jar" "$runtime/MExtensionServer.jar"
++mkdir -p "$work/model-classes"
++"$java_home/bin/javac" --release 21 -proc:none -d "$work/model-classes" \
++  "$source_dir/SManga\$ExternalLink.java" \
++  "$source_dir/SManga\$ExtraInfo.java" \
++  "$source_dir/SManga\$Rating.java" \
++  "$source_dir/SManga\$Stats.java" \
++  "$source_dir/SChapter\$ContentAccess.java" \
++  "$source_dir/SChapter\$Stats.java"
++"$java_home/bin/javac" --release 8 -proc:none -d "$work/model-classes" \
++  "$source_dir/sun/misc/Unsafe.java"
++"$java_home/bin/jar" -uf "$runtime/MExtensionServer.jar" -C "$work/model-classes" .
+ "$java_home/bin/java" --class-path "$runtime/MExtensionServer.jar" \
+   "$source_dir/BytecodeOverlay.java" "$runtime/MExtensionServer.jar" "$runtime/ExtCompat.jar"
+ "$java_home/bin/javac" --release 21 -proc:none -classpath "$runtime/MExtensionServer.jar" \
+diff --git a/ios/MihonRuntime/sun/misc/Unsafe.java b/ios/MihonRuntime/sun/misc/Unsafe.java
+new file mode 100644
+index 00000000..55494a81
+--- /dev/null
++++ b/ios/MihonRuntime/sun/misc/Unsafe.java
+@@ -0,0 +1,7 @@
++package sun.misc;
++
++public final class Unsafe {
++    public static final int ARRAY_BYTE_BASE_OFFSET = 16;
++
++    private Unsafe() {}
++}
