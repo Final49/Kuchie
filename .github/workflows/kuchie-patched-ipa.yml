@@ -1,0 +1,66 @@
+
+name: Build Kuchie Patched IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Save patch
+        run: cp kuchie.patch "$RUNNER_TEMP/kuchie.patch"
+
+      - name: Checkout official Kuchie v2.6.0
+        run: |
+          git fetch --depth=1 https://github.com/kuchie-app/Kuchie.git refs/tags/v2.6.0
+          git checkout --detach FETCH_HEAD
+
+      - name: Apply runtime patch
+        run: |
+          git apply --check "$RUNNER_TEMP/kuchie.patch"
+          git apply --verbose "$RUNNER_TEMP/kuchie.patch"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+
+      - name: Bootstrap
+        run: tool/bootstrap
+
+      - name: Prepare iOS runtime
+        run: bash ios/MihonRuntime/prepare.sh
+
+      - name: Build iOS
+        run: flutter build ios --release --no-codesign
+
+      - name: Embed entitlements
+        run: bash tool/embed_entitlements
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qr Kuchie-Patched.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kuchie-Patched-IPA
+          path: Kuchie-Patched.ipa
+          if-no-files-found: error
